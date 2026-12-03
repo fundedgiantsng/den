@@ -83,6 +83,10 @@ export class RobaseService {
       return '+' + clean;
     }
 
+    if (/^[789]\d{9}$/.test(clean)) {
+      return '+234' + clean;
+    }
+
     return '+' + clean;
   }
 
@@ -168,6 +172,7 @@ export class RobaseService {
       });
 
       const data = await response.json().catch(() => ({}));
+      this.logger.log(`Robase verifyOtp response (otpId=${options.otpId}): HTTP ${response.status} ${JSON.stringify(data)}`);
 
       if (!response.ok || data.error) {
         const errorMsg = data.error?.message || data.message || `Verification error HTTP ${response.status}`;
@@ -178,8 +183,9 @@ export class RobaseService {
         };
       }
 
+      const isValid = data.valid === true || data.status === 'verified' || data.data?.valid === true;
       return {
-        valid: data.valid === true,
+        valid: isValid,
         status: data.status,
         attemptsRemaining: data.attempts_remaining,
       };
