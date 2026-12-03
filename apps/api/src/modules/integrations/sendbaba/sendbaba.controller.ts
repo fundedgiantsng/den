@@ -83,6 +83,47 @@ export class SendbabaController {
       </div>
     `;
 
+    const brevoApiKey = (process.env.BREVO_API_KEY || '').trim().replace(/[^\x20-\x7E]/g, '');
+    const configuredProvider = process.env.EMAIL_PROVIDER;
+    if (brevoApiKey && configuredProvider !== 'sendbaba') {
+      const senderEmail = process.env.BREVO_SENDER_EMAIL || process.env.SENDBABA_FROM_EMAIL || process.env.SMTP_FROM || 'support@fundedgiants.ng';
+      const senderName = process.env.BREVO_SENDER_NAME || process.env.SENDBABA_FROM_NAME || process.env.SMTP_FROM_NAME || 'FundedGiants Operations';
+      try {
+        const brevoRes = await fetch('https://api.brevo.com/v3/smtp/email', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'api-key': brevoApiKey,
+          },
+          body: JSON.stringify({
+            sender: { name: senderName, email: senderEmail },
+            to: [{ email: recipient }],
+            subject,
+            htmlContent: html,
+          }),
+        });
+        const brevoData: any = await brevoRes.json().catch(() => ({}));
+        if (brevoRes.ok) {
+          return {
+            success: true,
+            message: `Test email sent via Brevo to ${recipient} (Message ID: ${brevoData.messageId || 'sent'})`,
+            details: { success: true, provider: 'brevo', messageId: brevoData.messageId || 'sent' },
+          };
+        }
+        return {
+          success: false,
+          message: `Brevo delivery failed: ${brevoData.message || brevoRes.statusText}`,
+          details: { success: false, provider: 'brevo', error: brevoData },
+        };
+      } catch (err: any) {
+        return {
+          success: false,
+          message: `Brevo delivery error: ${err.message}`,
+          details: { success: false, provider: 'brevo', error: err.message },
+        };
+      }
+    }
+
     const res = await this.sendbabaService.sendEmail({
       to: recipient,
       subject,
