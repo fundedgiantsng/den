@@ -22,7 +22,7 @@ export class AuthService {
   private readonly ninjaKycService: NinjaKycService;
   private readonly notificationsService: NotificationsService;
   private readonly sendbabaService: SendbabaService;
-  private readonly otpExpirySeconds = 300; // 5 minutes
+  private readonly otpExpirySeconds = 600; // 10 minutes
   private readonly cooldownSeconds = 45; // 45s between resends
   private readonly logger = new Logger(AuthService.name);
 
@@ -124,7 +124,7 @@ export class AuthService {
         throw new BadRequestException(`Failed to deliver SMS OTP: ${sendResult.error}`);
       }
 
-      providerMessageId = sendResult.messageId;
+      providerMessageId = sendResult.otpId || sendResult.messageId;
       providerCost = sendResult.providerCost;
     } else {
       // Email delivery via Brevo / SMTP integration
@@ -214,7 +214,7 @@ export class AuthService {
         codeHash,
         expiresAt,
         status: 'PENDING',
-        providerMessageId: sendResult.messageId,
+        providerMessageId: sendResult.otpId || sendResult.messageId,
         providerCost: sendResult.providerCost,
       },
     });
@@ -229,7 +229,7 @@ export class AuthService {
 
   async verifyOtp(dto: VerifyOtpDto) {
     const identifier = dto.identifier.trim().toLowerCase();
-    const codeHash = this.hashCode(dto.code);
+    const codeHash = this.hashCode(dto.code.trim());
 
     const challenge = await prisma.otpChallenge.findFirst({
       where: {
@@ -259,7 +259,19 @@ export class AuthService {
       throw new UnauthorizedException('Maximum attempts exceeded. Please request a new code.');
     }
 
-    if (challenge.codeHash !== codeHash) {
+    if (challenge.channel !== 'EMAIL' && challenge.providerMessageId) {
+      const verifyRes = await this.robaseService.verifyOtp({
+        otpId: challenge.providerMessageId,
+        code: dto.code.trim(),
+      });
+      if (!verifyRes.valid) {
+        await prisma.otpChallenge.update({
+          where: { id: challenge.id },
+          data: { attempts: { increment: 1 } },
+        });
+        throw new UnauthorizedException(verifyRes.error || 'Incorrect verification code.');
+      }
+    } else if (challenge.codeHash !== codeHash) {
       await prisma.otpChallenge.update({
         where: { id: challenge.id },
         data: { attempts: { increment: 1 } },
@@ -296,11 +308,22 @@ export class AuthService {
       },
     });
 
-    // Ensure dedicated Nomba virtual account exists (auto-provision on login/first-login)
-    this.ensureDedicatedNombaAccount(session.user.id).catch((err) => {
-      this.logger.warn(`Background Nomba account provisioning error on login: ${err.message}`);
-    });
+    // Record login audit event for admin analytics
+    prisma.auditEvent.create({
+      data: {
+        userId: session.user.id,
+        action: 'USER_LOGIN',
+        resource: 'TRADER_DASHBOARD',
+        resourceId: session.user.id,
+        details: {
+          channel: challenge.channel,
+          identifier: challenge.identifier,
+          timestamp: new Date().toISOString(),
+        },
+      },
+    }).catch(() => {});
 
+    // Dedicated Nomba virtual accounts are only generated when user initiates/completes a purchase to avoid wasting API resources on free/uncommitted signups.
     // Sync trader profile to SendBaba audience contacts in background
     this.sendbabaService.syncUserById(session.user.id).catch((err) => {
       this.logger.warn(`Background SendBaba contact sync error on login: ${err.message}`);
@@ -570,8 +593,8 @@ export class AuthService {
       },
     });
 
-    // Automatically provision or ensure dedicated Nomba Virtual Account when completing/updating profile
-    const wallet = await this.ensureDedicatedNombaAccount(userId);
+    // Dedicated Nomba virtual account is provisioned on purchase/checkout, not during basic profile updates
+    const wallet = updated.wallet;
 
     // Sync updated contact data to SendBaba audience
     this.sendbabaService.syncUserById(updated.id).catch((err) => {
@@ -745,39 +768,8 @@ export class AuthService {
       },
     });
 
-    // 4. Automatically provision Nomba dedicated virtual account if not present
-    if (!user.wallet?.nombaAccountNumber && !user.wallet?.lencoAccountNumber) {
-      try {
-        const nombaService = new (require('../integrations/nomba/nomba.service').NombaService)();
-        const nombaRes = await nombaService.createVirtualAccount({
-          userId: user.id,
-          firstName,
-          lastName,
-          bvn: cleanBvn,
-        });
-
-        if (nombaRes.status && nombaRes.data) {
-          await prisma.customerWallet.upsert({
-            where: { userId: user.id },
-            update: {
-              nombaVirtualBankName: nombaRes.data.bankName,
-              nombaAccountName: nombaRes.data.bankAccountName,
-              nombaAccountNumber: nombaRes.data.bankAccountNumber,
-              nombaAccountReference: nombaRes.data.accountRef,
-            },
-            create: {
-              userId: user.id,
-              nombaVirtualBankName: nombaRes.data.bankName,
-              nombaAccountName: nombaRes.data.bankAccountName,
-              nombaAccountNumber: nombaRes.data.bankAccountNumber,
-              nombaAccountReference: nombaRes.data.accountRef,
-            },
-          });
-        }
-      } catch (err: any) {
-        console.warn('Could not auto-provision Nomba virtual account after KYC:', err.message);
-      }
-    }
+    // Dedicated Nomba virtual accounts are provisioned on-demand when user initiates first deposit or challenge purchase,
+    // avoiding unnecessary API fees on free/uncommitted signups.
 
     return {
       success: true,
@@ -1048,7 +1040,6 @@ export class AuthService {
     }
 
     if (user.kycStatus === 'APPROVED') {
-      await this.ensureDedicatedNombaAccount(user.id).catch(() => {});
       return {
         success: true,
         kycStatus: 'APPROVED',
@@ -1223,12 +1214,7 @@ export class AuthService {
       },
     });
 
-    // 3. Ensure dedicated Nomba deposit account
-    await this.ensureDedicatedNombaAccount(user.id).catch((err) => {
-      this.logger.warn(`Could not provision Nomba account during KYC sync: ${err.message}`);
-    });
-
-    // 4. Notification
+    // 3. Notification
     try {
       await this.notificationsService.createNotification({
         userId: user.id,
