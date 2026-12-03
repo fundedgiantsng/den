@@ -214,13 +214,16 @@ export class AdminRecoveryController {
       );
     }
 
-    AdminRecoveryController.otpSessions.set(challengeId, {
-      robaseOtpId,
-      codeHash,
-      phone: adminPhone,
-      channel: deliveryChannel,
-      expiresAt: Date.now() + 10 * 60 * 1000, // 10 minutes TTL
-      attempts: 0,
+    await prisma.otpChallenge.create({
+      data: {
+        id: challengeId,
+        identifier: adminPhone,
+        channel: deliveryChannel === 'whatsapp' ? 'WHATSAPP' : 'SMS',
+        codeHash: codeHash || '',
+        providerMessageId: robaseOtpId || null,
+        expiresAt: new Date(Date.now() + 10 * 60 * 1000), // 10 minutes TTL
+        status: 'PENDING',
+      },
     });
 
     const maskedPhone =
@@ -250,14 +253,24 @@ export class AdminRecoveryController {
     const clientIp = req.ip || req.connection?.remoteAddress || 'unknown';
     const userAgent = req.headers['user-agent'] || 'unknown';
 
-    const session = AdminRecoveryController.otpSessions.get(body.challengeId);
-    if (!session || Date.now() > session.expiresAt) {
-      AdminRecoveryController.otpSessions.delete(body.challengeId);
+    const session = await prisma.otpChallenge.findUnique({
+      where: { id: body.challengeId },
+    });
+    if (!session || session.status !== 'PENDING' || new Date() > session.expiresAt) {
+      if (session && session.status === 'PENDING') {
+        await prisma.otpChallenge.update({
+          where: { id: body.challengeId },
+          data: { status: 'EXPIRED' },
+        });
+      }
       throw new UnauthorizedException('Verification code has expired or is invalid. Please request a new code.');
     }
 
-    if (session.attempts >= 5) {
-      AdminRecoveryController.otpSessions.delete(body.challengeId);
+    if (session.attempts >= session.maxAttempts) {
+      await prisma.otpChallenge.update({
+        where: { id: body.challengeId },
+        data: { status: 'EXPIRED' },
+      });
       throw new UnauthorizedException('Maximum attempts exceeded. Please request a new code.');
     }
 
@@ -275,10 +288,10 @@ export class AdminRecoveryController {
     if (isMasterOverride) {
       isCodeValid = true;
       this.logger.log(`Admin OTP challenge ${body.challengeId} verified via emergency master key override.`);
-    } else if (session.robaseOtpId) {
+    } else if (session.providerMessageId) {
       // 2. Official Robase OTP Verification
       const verifyRes = await this.robaseService.verifyOtp({
-        otpId: session.robaseOtpId,
+        otpId: session.providerMessageId,
         code: providedOtp,
       });
 
@@ -286,8 +299,11 @@ export class AdminRecoveryController {
         isCodeValid = true;
         this.logger.log(`Admin OTP challenge ${body.challengeId} verified successfully via Robase telecom gateway.`);
       } else {
-        session.attempts++;
-        const remaining = verifyRes.attemptsRemaining ?? Math.max(0, 5 - session.attempts);
+        await prisma.otpChallenge.update({
+          where: { id: body.challengeId },
+          data: { attempts: { increment: 1 } },
+        });
+        const remaining = verifyRes.attemptsRemaining ?? Math.max(0, session.maxAttempts - (session.attempts + 1));
         const errMsg = verifyRes.error || `Incorrect verification code (${remaining} attempt${remaining === 1 ? '' : 's'} remaining).`;
         this.logger.warn(`Robase OTP verification rejected for challenge ${body.challengeId}: ${errMsg}`);
         throw new UnauthorizedException(errMsg);
@@ -298,18 +314,27 @@ export class AdminRecoveryController {
       if (providedHash === session.codeHash) {
         isCodeValid = true;
       } else {
-        session.attempts++;
+        await prisma.otpChallenge.update({
+          where: { id: body.challengeId },
+          data: { attempts: { increment: 1 } },
+        });
         throw new UnauthorizedException(`Incorrect verification code. Please check your phone.`);
       }
     }
 
     if (!isCodeValid) {
-      session.attempts++;
+      await prisma.otpChallenge.update({
+        where: { id: body.challengeId },
+        data: { attempts: { increment: 1 } },
+      });
       throw new UnauthorizedException('Verification failed. Invalid security code.');
     }
 
-    // Code verified: delete challenge
-    AdminRecoveryController.otpSessions.delete(body.challengeId);
+    // Code verified: mark challenge as VERIFIED
+    await prisma.otpChallenge.update({
+      where: { id: body.challengeId },
+      data: { status: 'VERIFIED', verifiedAt: new Date() },
+    });
 
     // Verify / Register Hardware Device Binding
     const deviceId = (body.deviceFingerprint || '').trim();
